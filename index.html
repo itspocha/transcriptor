@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Call Transcript Helper</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, sans-serif; color-scheme: dark; }
+    body { margin: 0; padding: 16px; background: #111827; color: #f3f4f6; max-width: 900px; margin-inline: auto; }
+    h2 { margin: 0 0 12px; font-size: 1.2rem; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; background: #374151; font-weight: 500; }
+    .badge.live { background: #065f46; color: #6ee7b7; }
+    .session-bar {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center;
+      background: #1f2937; padding: 8px 10px; border-radius: 8px; border: 1px solid #374151;
+    }
+    .session-bar select { max-width: 260px; }
+    .session-bar input[type="text"] { flex: 1; min-width: 150px; cursor: text; background: #111827; }
+    .date-tag { font-size: 0.78rem; color: #9ca3af; font-family: monospace; white-space: nowrap; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+    button, select, input[type="text"] {
+      background: #1f2937; color: #f9fafb; border: 1px solid #374151;
+      padding: 7px 12px; border-radius: 6px; font-size: 0.88rem; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #374151; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: #2563eb; border-color: #1d4ed8; font-weight: 600; }
+    .btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+    .btn-stop { background: #dc2626; border-color: #b91c1c; font-weight: 600; }
+    .opts { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.82rem; color: #d1d5db; margin-bottom: 10px; }
+    .meters { display: flex; gap: 16px; font-size: 0.78rem; color: #9ca3af; margin-bottom: 8px; }
+    .bar-wrap { width: 90px; height: 8px; background: #1f2937; border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-left: 6px; }
+    .bar { height: 100%; width: 0%; background: #10b981; transition: width 0.1s; }
+    #log {
+      background: #030712; border: 1px solid #374151; border-radius: 8px;
+      height: 55vh; overflow-y: auto; padding: 12px; font-size: 0.9rem; line-height: 1.5;
+    }
+    .line { margin-bottom: 6px; }
+    .ts { color: #6b7280; font-family: monospace; font-size: 0.8rem; margin-right: 6px; }
+    .spk-Customer { color: #fbbf24; font-weight: 600; }
+    .spk-Agent { color: #60a5fa; font-weight: 600; }
+    .spk-Note { color: #a78bfa; font-weight: 600; }
+    #interim { color: #9ca3af; font-style: italic; min-height: 1.4em; margin-top: 8px; font-size: 0.88rem; }
+    .note-row { display: flex; gap: 8px; margin-top: 10px; }
+    .note-row input { flex: 1; cursor: text; }
+  </style>
+</head>
+<body>
+  <h2>
+    <span>Tech Support Call Transcript Helper</span>
+    <span id="status" class="badge">Idle</span>
+  </h2>
+
+  <div class="session-bar">
+    <select id="sessionSelect" title="Switch saved transcript"></select>
+    <input type="text" id="transcriptName" placeholder="Transcript name..." title="Transcript name" />
+    <span id="transcriptDate" class="date-tag" title="Saved date"></span>
+    <button id="saveSessionBtn" title="Save name & transcript">Save</button>
+    <button id="newSessionBtn" title="Start a new transcript">+ New</button>
+    <button id="deleteSessionBtn" title="Delete current saved transcript">Delete</button>
+  </div>
+
+  <div class="controls">
+    <button id="startBothBtn" class="btn-primary">Start Two-Way Capture (Genesys Tab + Mic)</button>
+    <button id="startMicBtn">Mic Only</button>
+    <button id="stopBtn" class="btn-stop" disabled>Stop</button>
+    <select id="langSelect">
+      <option value="en-US">English (US)</option>
+      <option value="en-IN">English (India)</option>
+      <option value="en-GB">English (UK)</option>
+    </select>
+    <button id="copyCleanBtn">Copy (PII Scrubbed)</button>
+    <button id="copyRawBtn">Copy Raw</button>
+    <button id="downloadBtn">Download .txt</button>
+    <button id="clearBtn">Clear</button>
+  </div>
+
+  <div class="opts">
+    <label><input type="checkbox" id="localMode" /> On-device recognition (<code>processLocally</code> - requires browser language pack)</label>
+    <label><input type="checkbox" id="autoScroll" checked /> Auto-scroll</label>
+  </div>
+
+  <div class="meters">
+    <div>Customer (Tab): <span class="bar-wrap"><span id="custBar" class="bar"></span></span></div>
+    <div>Agent (Mic): <span class="bar-wrap"><span id="micBar" class="bar"></span></span></div>
+  </div>
+
+  <div id="log"></div>
+  <div id="interim"></div>
+
+  <div class="note-row">
+    <input type="text" id="noteInput" placeholder="Type a quick manual note (ticket #, error code) and press Enter..." />
+    <button id="addNoteBtn">Add Note</button>
+  </div>
+
+  <!-- Hidden video keeps captured tab stream active in background -->
+  <video id="keepAliveVid" muted playsinline style="display:none"></video>
+
+  <script>
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const statusEl = document.getElementById('status');
+    const logEl = document.getElementById('log');
+    const interimEl = document.getElementById('interim');
+    const startBothBtn = document.getElementById('startBothBtn');
+    const startMicBtn = document.getElementById('startMicBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const keepAliveVid = document.getElementById('keepAliveVid');
+
+    const sessionSelect = document.getElementById('sessionSelect');
+    const transcriptNameEl = document.getElementById('transcriptName');
+    const transcriptDateEl = document.getElementById('transcriptDate');
+    const saveSessionBtn = document.getElementById('saveSessionBtn');
+    const newSessionBtn = document.getElementById('newSessionBtn');
+    const deleteSessionBtn = document.getElementById('deleteSessionBtn');
+
+    const STORAGE_KEY = 'cth_saved_transcripts_v1';
+    const ACTIVE_ID_KEY = 'cth_active_transcript_id_v1';
+
+    let transcripts = [];
+    let activeTranscriptId = null;
+    let entries = [];
+    let recognition = null;
+    let activeTrack = null;
+    let shouldRun = false;
+    let audioCtx = null;
+    let streams = [];
+    let meterTimer = null;
+    let custEnergy = 0, micEnergy = 0;
+    let twoWayActive = false;
+
+    function formatSavedDate(d = new Date()) {
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function persistStorage() {
+      try {
+        const active = transcripts.find(t => t.id === activeTranscriptId);
+        if (active) {
+          active.entries = entries;
+        }
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(transcripts));
+        localStorage.setItem(ACTIVE_ID_KEY, activeTranscriptId || '');
+      } catch (e) {
+        statusEl.textContent = 'Storage Full (Delete old transcripts)';
+      }
+    }
+
+    function renderSessionDropdown() {
+      sessionSelect.innerHTML = '';
+      transcripts.forEach(t => {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = `${t.name} (${t.date}) [${t.entries.length}]`;
+        if (t.id === activeTranscriptId) opt.selected = true;
+        sessionSelect.appendChild(opt);
+      });
+    }
+
+    function renderLogFromEntries() {
+      logEl.innerHTML = '';
+      entries.forEach(item => {
+        const div = document.createElement('div');
+        div.className = 'line';
+        div.innerHTML = `<span class="ts">[${item.time}]</span><span class="spk-${item.speaker}">${item.speaker}:</span> ${escapeHTML(item.text)}`;
+        logEl.appendChild(div);
+      });
+      if (document.getElementById('autoScroll').checked) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+
+    function loadTranscript(id) {
+      const target = transcripts.find(t => t.id === id) || transcripts[0];
+      if (!target) return;
+      activeTranscriptId = target.id;
+      entries = Array.isArray(target.entries) ? target.entries : [];
+      transcriptNameEl.value = target.name;
+      transcriptDateEl.textContent = target.date;
+      renderLogFromEntries();
+      renderSessionDropdown();
+      persistStorage();
+    }
+
+    function createNewTranscript(customName) {
+      const now = new Date();
+      const dateStr = formatSavedDate(now);
+      const newDoc = {
+        id: String(Date.now()) + '_' + Math.random().toString(36).slice(2, 6),
+        name: (customName && customName.trim()) ? customName.trim() : `Transcript ${dateStr}`,
+        date: dateStr,
+        entries: []
+      };
+      transcripts.unshift(newDoc);
+      loadTranscript(newDoc.id);
+    }
+
+    function initStorage() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        const savedId = localStorage.getItem(ACTIVE_ID_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            transcripts = parsed;
+            activeTranscriptId = savedId && transcripts.some(t => t.id === savedId)
+              ? savedId
+              : transcripts[0].id;
+            loadTranscript(activeTranscriptId);
+            return;
+          }
+        }
+      } catch (_) {}
+      createNewTranscript('Call Transcript');
+    }
+
+    function flashStatus(tempText) {
+      const prevText = statusEl.textContent;
+      statusEl.textContent = tempText;
+      setTimeout(() => {
+        if (statusEl.textContent === tempText) {
+          statusEl.textContent = prevText;
+        }
+      }, 1500);
+    }
+
+    transcriptNameEl.addEventListener('input', () => {
+      const active = transcripts.find(t => t.id === activeTranscriptId);
+      if (active) {
+        active.name = transcriptNameEl.value.trim() || 'Untitled Transcript';
+        persistStorage();
+        renderSessionDropdown();
+      }
+    });
+
+    saveSessionBtn.onclick = () => {
+      const active = transcripts.find(t => t.id === activeTranscriptId);
+      if (active) {
+        active.name = transcriptNameEl.value.trim() || 'Untitled Transcript';
+        transcriptNameEl.value = active.name;
+        persistStorage();
+        renderSessionDropdown();
+        flashStatus('Saved!');
+      }
+    };
+
+    newSessionBtn.onclick = () => {
+      persistStorage();
+      createNewTranscript();
+      transcriptNameEl.focus();
+      transcriptNameEl.select();
+      flashStatus('New Transcript Started');
+    };
+
+    sessionSelect.onchange = () => {
+      persistStorage();
+      loadTranscript(sessionSelect.value);
+    };
+
+    deleteSessionBtn.onclick = () => {
+      const active = transcripts.find(t => t.id === activeTranscriptId);
+      if (!active) return;
+      if (!confirm(`Delete saved transcript "${active.name}" (${active.date})?`)) return;
+      transcripts = transcripts.filter(t => t.id !== active.id);
+      if (transcripts.length === 0) {
+        createNewTranscript('Call Transcript');
+      } else {
+        loadTranscript(transcripts[0].id);
+      }
+      flashStatus('Deleted');
+    };
+
+    if (!SpeechRec) {
+      statusEl.textContent = 'Unsupported Browser (Use Chrome or Edge)';
+      startBothBtn.disabled = true;
+      startMicBtn.disabled = true;
+    }
+
+    function nowTS() {
+      return new Date().toLocaleTimeString([], { hour12: false });
+    }
+
+    function escapeHTML(str) {
+      return str.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function scrubPII(text) {
+      return text
+        .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[EMAIL]')
+        .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[IP_ADDR]')
+        .replace(/\b(?:\+?\d[\d\s\-().]{6,}\d)\b/g, '[REDACTED_NUM]');
+    }
+
+    function addEntry(speaker, text) {
+      if (!text) return;
+      const item = { time: nowTS(), speaker, text };
+      entries.push(item);
+      const div = document.createElement('div');
+      div.className = 'line';
+      div.innerHTML = `<span class="ts">[${item.time}]</span><span class="spk-${speaker}">${speaker}:</span> ${escapeHTML(text)}`;
+      logEl.appendChild(div);
+      if (document.getElementById('autoScroll').checked) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      persistStorage();
+      renderSessionDropdown();
+    }
+
+    function getRMS(analyser, buf) {
+      if (!analyser) return 0;
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      return Math.sqrt(sum / buf.length);
+    }
+
+    async function startCapture(twoWay) {
+      try {
+        stopCapture();
+        twoWayActive = twoWay;
+        audioCtx = new AudioContext();
+        await audioCtx.resume();
+        const dest = audioCtx.createMediaStreamDestination();
+
+        let custAnalyser = null, micAnalyser = null;
+
+        if (twoWay) {
+          const tabStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          streams.push(tabStream);
+          if (tabStream.getAudioTracks().length === 0) {
+            stopCapture();
+            alert('No tab audio was shared. Click Start again, select your Genesys browser tab, and turn ON "Also share tab audio".');
+            return;
+          }
+          keepAliveVid.srcObject = tabStream;
+          keepAliveVid.play().catch(() => {});
+          tabStream.getVideoTracks()[0].onended = () => stopCapture();
+
+          const tabSource = audioCtx.createMediaStreamSource(new MediaStream([tabStream.getAudioTracks()[0]]));
+          custAnalyser = audioCtx.createAnalyser();
+          custAnalyser.fftSize = 256;
+          tabSource.connect(custAnalyser);
+          custAnalyser.connect(dest);
+        }
+
+        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        streams.push(micStream);
+        const micSource = audioCtx.createMediaStreamSource(micStream);
+        micAnalyser = audioCtx.createAnalyser();
+        micAnalyser.fftSize = 256;
+        micSource.connect(micAnalyser);
+        micAnalyser.connect(dest);
+
+        const bufA = new Uint8Array(256);
+        const bufB = new Uint8Array(256);
+        meterTimer = setInterval(() => {
+          const c = getRMS(custAnalyser, bufA);
+          const m = getRMS(micAnalyser, bufB);
+          if (c > 0.015) custEnergy += c;
+          if (m > 0.015) micEnergy += m;
+          document.getElementById('custBar').style.width = Math.min(100, Math.round(c * 400)) + '%';
+          document.getElementById('micBar').style.width = Math.min(100, Math.round(m * 400)) + '%';
+        }, 120);
+
+        activeTrack = dest.stream.getAudioTracks()[0];
+        shouldRun = true;
+        launchRecognizer();
+
+        startBothBtn.disabled = true;
+        startMicBtn.disabled = true;
+        stopBtn.disabled = false;
+        statusEl.textContent = twoWay ? 'Live (Genesys Tab + Mic)' : 'Live (Mic Only)';
+        statusEl.className = 'badge live';
+      } catch (err) {
+        stopCapture();
+        statusEl.textContent = 'Cancelled / Error: ' + err.message;
+      }
+    }
+
+    function launchRecognizer() {
+      recognition = new SpeechRec();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = document.getElementById('langSelect').value;
+      if ('processLocally' in recognition && document.getElementById('localMode').checked) {
+        recognition.processLocally = true;
+      }
+
+      recognition.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          const txt = res[0].transcript.trim();
+          if (res.isFinal) {
+            let speaker = 'Agent';
+            if (twoWayActive) {
+              speaker = custEnergy > micEnergy * 1.1 ? 'Customer' : 'Agent';
+            }
+            custEnergy = 0;
+            micEnergy = 0;
+            addEntry(speaker, txt);
+          } else {
+            interim += txt + ' ';
+          }
+        }
+        interimEl.textContent = interim ? 'Listening: ' + interim : '';
+      };
+
+      recognition.onerror = (e) => {
+        if (e.error === 'not-allowed' || e.error === 'language-not-supported') {
+          statusEl.textContent = 'Speech Error: ' + e.error + (document.getElementById('localMode').checked ? ' (Uncheck On-device mode)' : '');
+          shouldRun = false;
+        }
+      };
+
+      recognition.onend = () => {
+        if (shouldRun) {
+          setTimeout(() => {
+            if (!shouldRun) return;
+            try { startRecWithTrack(); } catch (_) {}
+          }, 150);
+        }
+      };
+
+      startRecWithTrack();
+    }
+
+    function startRecWithTrack() {
+      try {
+        if (activeTrack) recognition.start(activeTrack);
+        else recognition.start();
+      } catch (_) {
+        recognition.start();
+      }
+    }
+
+    function stopCapture() {
+      shouldRun = false;
+      if (meterTimer) { clearInterval(meterTimer); meterTimer = null; }
+      if (recognition) { try { recognition.stop(); } catch (_) {} recognition = null; }
+      streams.forEach(s => s.getTracks().forEach(t => t.stop()));
+      streams = [];
+      keepAliveVid.srcObject = null;
+      if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+      activeTrack = null;
+      interimEl.textContent = '';
+      document.getElementById('custBar').style.width = '0%';
+      document.getElementById('micBar').style.width = '0%';
+      startBothBtn.disabled = false;
+      startMicBtn.disabled = false;
+      stopBtn.disabled = true;
+      statusEl.textContent = 'Stopped';
+      statusEl.className = 'badge';
+    }
+
+    function formatTranscript(scrub) {
+      const raw = entries.map(e => `[${e.time}] ${e.speaker}: ${e.text}`).join('\n');
+      return scrub ? scrubPII(raw) : raw;
+    }
+
+    startBothBtn.onclick = () => startCapture(true);
+    startMicBtn.onclick = () => startCapture(false);
+    stopBtn.onclick = stopCapture;
+
+    document.getElementById('copyCleanBtn').onclick = async () => {
+      await navigator.clipboard.writeText(formatTranscript(true));
+      statusEl.textContent = 'Copied (PII Scrubbed)!';
+    };
+    document.getElementById('copyRawBtn').onclick = async () => {
+      await navigator.clipboard.writeText(formatTranscript(false));
+      statusEl.textContent = 'Copied Raw!';
+    };
+    document.getElementById('downloadBtn').onclick = () => {
+      const blob = new Blob([formatTranscript(true)], { type: 'text/plain' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `call-transcript-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.txt`;
+      a.click();
+    };
+    document.getElementById('clearBtn').onclick = () => {
+      entries = [];
+      logEl.innerHTML = '';
+      persistStorage();
+      renderSessionDropdown();
+    };
+
+    function submitNote() {
+      const inp = document.getElementById('noteInput');
+      if (inp.value.trim()) {
+        addEntry('Note', inp.value.trim());
+        inp.value = '';
+      }
+    }
+    document.getElementById('addNoteBtn').onclick = submitNote;
+    document.getElementById('noteInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter') submitNote();
+    });
+
+    initStorage();
+  </script>
+</body>
+</html>
